@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+Keys.json
+keys.json
+logs/
+volumes/
+ai_output/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,166 @@
+"""
+Cross-Encoder 重排序模块
+在 RRF 融合后对候选文档做语义精排，解决 RRF 只看排名不看语义的问题
+"""
+
+import logging
+from typing import List, Optional
+
+import numpy as np
+from langchain_core.documents import Document
+
+logger = logging.getLogger(__name__)
+
+
+class CrossEncoderReranker:
+    """Cross-Encoder 重排序器，使用 BGE-Reranker 对候选文档语义精排"""
+
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-reranker-v2-m3",
+        device: str = "cpu",
+    ):
+        """
+        初始化重排序器
+
+        Args:
+            model_name: HuggingFace 重排序模型名称
+            device: 推理设备 (cpu / cuda)
+        """
+        self.model_name = model_name
+        self.device = device
+        self._model = None
+        self._tokenizer = None
+        self._initialized = False
+
+    def _ensure_initialized(self):
+        """延迟加载模型，避免首次导入时占用内存"""
+        if self._initialized:
+            return
+        try:
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            self._model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_name
+            )
+            self._model.to(self.device)
+            self._model.eval()
+            self._initialized = True
+            logger.info(
+                f"Cross-Encoder 重排序模型加载完成: {self.model_name} (device={self.device})"
+            )
+        except ImportError:
+            logger.warning(
+                "transformers 未安装，重排序功能将使用降级方案（保持 RRF 原始排序）。"
+                "如需启用 Cross-Encoder 重排序，请执行: pip install transformers torch"
+            )
+            self._initialized = True
+        except Exception as e:
+            logger.error(f"加载重排序模型失败: {e}，将使用降级方案")
+            self._initialized = True
+
+    def rerank(
+        self,
+        query: str,
+        documents: List[Document],
+        top_k: int = 5,
+        batch_size: int = 8,
+    ) -> List[Document]:
+        """
+        对候选文档列表进行语义重排序
+
+        Args:
+            query: 用户查询
+            documents: RRF 融合后的候选文档列表（通常 20 个）
+            top_k: 返回的文档数量
+            batch_size: 批量推理大小
+
+        Returns:
+            重排序后的 Top-K 文档，metadata 中增加 rerank_score 字段
+        """
+        if not documents:
+            return documents
+
+        self._ensure_initialized()
+
+        # 使用模型推理
+        if self._model is not None:
+            return self._model_rerank(query, documents, top_k, batch_size)
+        else:
+            # 降级方案：保持 RRF 原始排序
+            return self._fallback_rerank(query, documents, top_k)
+
+    def _model_rerank(
+        self,
+        query: str,
+        documents: List[Document],
+        top_k: int,
+        batch_size: int,
+    ) -> List[Document]:
+        """使用 BGE-Reranker 模型进行重排序"""
+        import torch
+
+        all_scores = []
+        for i in range(0, len(documents), batch_size):
+            batch_docs = documents[i : i + batch_size]
+            # 构造 (query, doc) 对，截断长文本避免超 token 限制
+            pairs = [
+                [query, doc.page_content[:1500]] for doc in batch_docs
+            ]
+
+            inputs = self._tokenizer(
+                pairs,
+                padding=True,
+                truncation=True,
+                max_length=512,
+                return_tensors="pt",
+            ).to(self.device)
+
+            with torch.no_grad():
+                outputs = self._model(**inputs)
+                scores = outputs.logits.squeeze(-1).cpu().numpy()
+                if scores.ndim == 0:
+                    scores = np.array([scores.item()])
+                all_scores.extend(scores.tolist())
+
+        # 按重排序分数降序排列
+        scored_docs = list(zip(documents, all_scores))
+        scored_docs.sort(key=lambda x: x[1], reverse=True)
+
+        # 构建带 rerank_score 的结果
+        reranked = []
+        for doc, score in scored_docs[:top_k]:
+            new_meta = dict(doc.metadata)
+            new_meta["rerank_score"] = float(score)
+            new_meta["reranked"] = True
+            new_meta["rerank_order"] = len(reranked) + 1
+            new_meta["final_score"] = float(score)
+            reranked.append(
+                Document(page_content=doc.page_content, metadata=new_meta)
+            )
+
+        logger.info(
+            f"Cross-Encoder 重排序完成: {len(documents)} 候选 -> {len(reranked)} 结果, "
+            f"最高分: {scored_docs[0][1]:.4f}, 最低分: {scored_docs[-1][1]:.4f}"
+        )
+        return reranked
+
+    def _fallback_rerank(
+        self, query: str, documents: List[Document], top_k: int
+    ) -> List[Document]:
+        """降级方案：保持原 RRF 排序不变"""
+        logger.warning(
+            f"使用降级重排序（保持 RRF 原始排序），返回前 {top_k} 个文档"
+        )
+        return documents[:top_k]
+
+    @staticmethod
+    def is_available() -> bool:
+        """检查重排序模型是否可用"""
+        try:
+            from transformers import AutoModelForSequenceClassification  # noqa: F401
+
+            return True
+        except ImportError:
+            return False
